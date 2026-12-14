@@ -1,0 +1,14 @@
+interface:
+  display_name: Ficha pericial contábil
+  short_description: Gera um PDF por processo com acordos e pagamentos
+  default_prompt: Use $gerar-ficha-pericial para gerar a ficha em PDF de cada processo
+    enviado.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

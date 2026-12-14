@@ -20,6 +20,9 @@ agent-tools/
 *.tmp
 *.part
 
+# Extração temporária
+_tmp_skill/
+
 # IDE / OS
 .idea/
 .vscode/
