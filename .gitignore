@@ -1,0 +1,33 @@
+# Ambientes
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+*.spec
+*.exe
+ExtraiProcesso*.exe
+
+# Saídas / testes locais
+saida*/
+uploads/
+agent-tools/
+*.crdownload
+*.tmp
+*.part
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Segredos / env
+.env
+.env.*
+!.env.example
