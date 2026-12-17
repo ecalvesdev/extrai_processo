@@ -8,6 +8,8 @@ Nessa janela: marcar #todos → clicar #operacao GerarPDF → aguardar download.
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -19,12 +21,21 @@ from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
 
+from projudi.browser import definir_pasta_download
 from projudi.constantes import TEMPO_DOWNLOAD_PDF_SEGUNDOS, TEXTOS_GERAR_PDF
-from projudi.util import clicar, normalizar_texto, sanitizar_numero_arquivo, texto_elemento
+from projudi.excecoes import CapturaCancelada
+from projudi.util import (
+    clicar,
+    navegador_vivo,
+    normalizar_texto,
+    sanitizar_numero_arquivo,
+    texto_elemento,
+)
 
 logger = logging.getLogger(__name__)
 
 _EXT_TEMP = (".crdownload", ".tmp", ".part", ".download")
+PREFIXO_TEMP = ".baixando_"
 _URL_PDF_HINTS = ("projudi-pdf.tjgo.jus.br", "PdfServico", "GerarPDF")
 
 _CHK_TODOS = (By.ID, "todos")
@@ -176,16 +187,18 @@ def _aguardar_janela_pdf(
     return None
 
 
-def _fechar_janela_pdf(driver: WebDriver, handle_pdf: str, handle_origem: str) -> None:
-    """Fecha a popup de PDF (se distinta) e volta à janela do processo."""
+def _fechar_janelas_novas(driver: WebDriver, antes: set[str], handle_origem: str) -> None:
+    """Fecha as popups abertas pelo download e volta à janela do processo."""
     try:
         handles = driver.window_handles
     except WebDriverException:
         return
 
-    if handle_pdf != handle_origem and handle_pdf in handles:
+    for h in handles:
+        if h in antes or h == handle_origem:
+            continue
         try:
-            driver.switch_to.window(handle_pdf)
+            driver.switch_to.window(h)
             driver.close()
         except WebDriverException:
             pass
@@ -233,8 +246,27 @@ def _abrir_janela_gerar_pdf(driver: WebDriver) -> tuple[str, str]:
     return handle_origem, handle_pdf
 
 
-def _marcar_todos(driver: WebDriver) -> None:
-    """Marca o checkbox #todos (Todos os Arquivos)."""
+def _marcar_volume(driver: WebDriver) -> int:
+    """Garante um volume escolhido, respeitando o que já veio marcado.
+
+    Retorna quantos volumes a tela oferece.
+    """
+    radios = []
+    for radio in driver.find_elements(
+        By.CSS_SELECTOR, "input.SelecionarRadio, input[name='myradio']"
+    ):
+        try:
+            if radio.is_displayed():
+                radios.append(radio)
+        except WebDriverException:
+            continue
+    if radios and not any(r.is_selected() for r in radios):
+        clicar(driver, radios[0])
+    return len(radios)
+
+
+def _marcar_todos(driver: WebDriver) -> int:
+    """Marca o checkbox #todos (Todos os Arquivos). Retorna o nº de volumes."""
     wait = WebDriverWait(driver, 15, poll_frequency=0.15)
     try:
         box = wait.until(EC.presence_of_element_located(_CHK_TODOS))
@@ -246,22 +278,18 @@ def _marcar_todos(driver: WebDriver) -> None:
             clicar(driver, box)
             time.sleep(0.25)
             if not box.is_selected():
+                # Marcar e avisar a página; um novo click() desmarcaria de volta.
                 driver.execute_script(
                     "arguments[0].checked = true;"
-                    "if (typeof jQuery !== 'undefined') { jQuery(arguments[0]).trigger('click'); }"
-                    "else { arguments[0].click(); }",
+                    "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
                     box,
                 )
                 time.sleep(0.2)
-        # Também marca o radio Volume 1 se existir (habilita divGerarPdf)
-        for radio in driver.find_elements(By.CSS_SELECTOR, "input.SelecionarRadio, input[name='myradio']"):
-            try:
-                if radio.is_displayed() and not radio.is_selected():
-                    clicar(driver, radio)
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-        logger.info("Checkbox #todos marcado.")
+        volumes = _marcar_volume(driver)
+        if not box.is_selected():
+            raise RuntimeError("a opção «Todos os Arquivos» não ficou marcada")
+        logger.info("Checkbox #todos marcado (%d volume(s)).", volumes)
+        return volumes
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Falha ao marcar #todos: {exc}") from exc
 
@@ -316,14 +344,16 @@ def _pdfs_na_pasta(pasta: Path) -> dict[Path, float]:
     return saida
 
 
-def _ainda_baixando(pasta: Path) -> bool:
+def _temporarios_na_pasta(pasta: Path) -> set[Path]:
     try:
-        for p in pasta.iterdir():
-            if p.name.lower().endswith(_EXT_TEMP):
-                return True
+        return {p for p in pasta.iterdir() if p.name.lower().endswith(_EXT_TEMP)}
     except OSError:
-        pass
-    return False
+        return set()
+
+
+def _parece_pdf(caminho: Path) -> bool:
+    with caminho.open("rb") as f:
+        return b"%PDF-" in f.read(1024)
 
 
 def _checar_controle(
@@ -333,7 +363,7 @@ def _checar_controle(
     """Levanta RuntimeError se cancelado; bloqueia enquanto pausado."""
     while True:
         if cancelar and cancelar():
-            raise RuntimeError("Cancelado pelo usuário.")
+            raise CapturaCancelada("Parado pelo usuário.")
         if pausado and pausado():
             time.sleep(0.35)
             continue
@@ -347,14 +377,28 @@ def esperar_pdf_baixado(
     timeout: float = TEMPO_DOWNLOAD_PDF_SEGUNDOS,
     cancelar: CancelarCb | None = None,
     pausado: PausadoCb | None = None,
+    temporarios_antigos: set[Path] | None = None,
+    navegador_ok: Callable[[], bool] | None = None,
 ) -> Path:
-    """Espera um PDF novo (ou modificado) aparecer em pasta."""
+    """Espera um PDF novo (ou modificado) aparecer em pasta.
+
+    `temporarios_antigos`: sobras de downloads interrompidos que não contam
+    como download em andamento. O tempo em pausa não consome o prazo.
+    """
     pasta = Path(pasta)
+    antigos = temporarios_antigos or set()
+    proxima_checagem = time.monotonic() + 5
     deadline = time.monotonic() + timeout
     ultimo_log = 0.0
     while time.monotonic() < deadline:
+        antes_pausa = time.monotonic()
         _checar_controle(cancelar, pausado)
-        if _ainda_baixando(pasta):
+        deadline += time.monotonic() - antes_pausa
+        if navegador_ok is not None and time.monotonic() >= proxima_checagem:
+            if not navegador_ok():
+                raise RuntimeError("O Chrome foi fechado durante o download.")
+            proxima_checagem = time.monotonic() + 5
+        if _temporarios_na_pasta(pasta) - antigos:
             agora = time.monotonic()
             if agora - ultimo_log > 15:
                 logger.info("Download em andamento (.crdownload/.tmp)...")
@@ -376,6 +420,10 @@ def esperar_pdf_baixado(
                 time.sleep(0.5)
                 tam2 = escolhido.stat().st_size
                 if tam1 == tam2 and tam1 > 0:
+                    if not _parece_pdf(escolhido):
+                        raise RuntimeError(
+                            "O Projudi entregou um arquivo que não é PDF. Tente novamente."
+                        )
                     logger.info("PDF baixado: %s (%d bytes)", escolhido.name, tam1)
                     return escolhido
             except OSError:
@@ -391,19 +439,35 @@ def renomear_pdf_estavel(origem: Path, numero: str, pasta: Path) -> Path:
     origem = Path(origem)
     if origem.resolve() == destino.resolve():
         return destino
-    if destino.exists():
-        try:
-            destino.unlink()
-        except OSError as exc:
-            logger.warning("Não foi possível sobrescrever %s: %s", destino, exc)
-            return origem
     try:
-        origem.replace(destino)
-        logger.info("PDF salvo como %s", destino.name)
-        return destino
+        origem.replace(destino)  # substitui de uma vez; nunca apaga o antigo antes
     except OSError as exc:
-        logger.warning("Falha ao renomear %s -> %s: %s", origem.name, destino.name, exc)
-        return origem
+        # Em geral o PDF anterior está aberto em um leitor: guarda com outro nome.
+        logger.warning("Não foi possível sobrescrever %s: %s", destino.name, exc)
+        destino = destino.with_name(f"{destino.stem}_{time.strftime('%Y%m%d-%H%M%S')}.pdf")
+        shutil.move(str(origem), str(destino))
+    logger.info("PDF salvo como %s", destino.name)
+    return destino
+
+
+def _remover_pasta(pasta: Path, tentativas: int = 8) -> None:
+    """Apaga a pasta; o Chrome pode segurá-la por instantes após o download."""
+    for _ in range(tentativas):
+        shutil.rmtree(pasta, ignore_errors=True)
+        if not pasta.exists():
+            return
+        time.sleep(0.25)
+    logger.info("Pasta temporária ainda em uso; será removida depois: %s", pasta.name)
+
+
+def limpar_downloads_interrompidos(pasta: Path) -> None:
+    """Remove pastas temporárias criadas por este programa em execuções anteriores."""
+    try:
+        for p in Path(pasta).glob(f"{PREFIXO_TEMP}*"):
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def baixar_pdf_completo(
@@ -414,8 +478,13 @@ def baixar_pdf_completo(
     timeout: float = TEMPO_DOWNLOAD_PDF_SEGUNDOS,
     cancelar: CancelarCb | None = None,
     pausado: PausadoCb | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> Path:
-    """Capa → nova janela GerarPDF → #todos → GerarPDF → salva {numero}.pdf."""
+    """Capa → nova janela GerarPDF → #todos → GerarPDF → salva {numero}.pdf.
+
+    Cada download cai em uma pasta temporária própria. Assim um download
+    atrasado de outro processo nunca é confundido com o atual.
+    """
     pasta_download = Path(pasta_download)
     pasta_download.mkdir(parents=True, exist_ok=True)
     _checar_controle(cancelar, pausado)
@@ -431,20 +500,35 @@ def baixar_pdf_completo(
             "e sem janela de gerar PDF."
         )
 
-    snapshot = _pdfs_na_pasta(pasta_download)
-    handle_origem, handle_pdf = _abrir_janela_gerar_pdf(driver)
+    exclusiva = Path(tempfile.mkdtemp(prefix=PREFIXO_TEMP, dir=pasta_download))
+    pasta_espera = exclusiva if definir_pasta_download(driver, exclusiva) else pasta_download
+    snapshot = _pdfs_na_pasta(pasta_espera)
+    temporarios = _temporarios_na_pasta(pasta_espera)
+    handle_origem = driver.current_window_handle
+    janelas_antes = set(driver.window_handles)
     try:
+        handle_origem, _ = _abrir_janela_gerar_pdf(driver)
         _checar_controle(cancelar, pausado)
-        _marcar_todos(driver)
+        volumes = _marcar_todos(driver)
+        if volumes > 1 and on_log:
+            on_log(
+                f"ATENÇÃO: {numero} tem {volumes} volumes no Projudi. Só o volume "
+                "marcado na tela é baixado; confira se o PDF está completo."
+            )
         _checar_controle(cancelar, pausado)
         _clicar_gerar_processo_pdf(driver)
         baixado = esperar_pdf_baixado(
-            pasta_download,
+            pasta_espera,
             snapshot=snapshot,
             timeout=timeout,
             cancelar=cancelar,
             pausado=pausado,
+            temporarios_antigos=temporarios,
+            navegador_ok=lambda: navegador_vivo(driver),
         )
         return renomear_pdf_estavel(baixado, numero, pasta_download)
     finally:
-        _fechar_janela_pdf(driver, handle_pdf, handle_origem)
+        _fechar_janelas_novas(driver, janelas_antes, handle_origem)
+        # Volta à pasta normal: downloads manuais no mesmo Chrome continuam valendo.
+        definir_pasta_download(driver, pasta_download)
+        _remover_pasta(exclusiva)

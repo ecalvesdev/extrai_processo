@@ -5,8 +5,11 @@ from __future__ import annotations
 import logging
 import re
 
+from selenium.common.exceptions import NoAlertPresentException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.wait import WebDriverWait
 
 from projudi.constantes import TEXTOS_SEM_ACESSO
 from projudi.util import clicar, normalizar_texto, texto_elemento
@@ -28,33 +31,12 @@ def texto_indica_sem_acesso(texto: str) -> bool:
 
 
 def _texto_pagina(driver: WebDriver) -> str:
-    partes: list[str] = []
-    try:
-        partes.append(driver.page_source or "")
-    except Exception:  # noqa: BLE001
-        pass
+    """Só o texto VISÍVEL: scripts e mensagens ocultas geravam falso «sem acesso»."""
     try:
         body = driver.find_elements(By.TAG_NAME, "body")
-        if body:
-            partes.append(texto_elemento(body[0]))
+        return (body[0].text or "") if body else ""
     except Exception:  # noqa: BLE001
-        pass
-    # alertas / mensagens comuns
-    for sel in (
-        ".alerta",
-        ".mensagem",
-        ".msgErro",
-        "#mensagem",
-        ".ui-dialog",
-        ".modal-body",
-    ):
-        try:
-            for el in driver.find_elements(By.CSS_SELECTOR, sel):
-                if el.is_displayed():
-                    partes.append(texto_elemento(el))
-        except Exception:  # noqa: BLE001
-            continue
-    return "\n".join(partes)
+        return ""
 
 
 def _texto_alertas_visiveis(driver: WebDriver) -> str:
@@ -98,6 +80,17 @@ def sem_acesso(driver: WebDriver) -> bool:
     return achou
 
 
+def _aceitar_confirmacao(driver: WebDriver) -> None:
+    """Aceita o «Confirma o pedido?» do navegador, se aparecer."""
+    try:
+        WebDriverWait(driver, 1.5, poll_frequency=0.1).until(EC.alert_is_present())
+        alerta = driver.switch_to.alert
+        logger.info("Confirmação do pedido de acesso: %s", (alerta.text or "")[:120])
+        alerta.accept()
+    except (TimeoutException, NoAlertPresentException):
+        pass
+
+
 def pedir_acesso(driver: WebDriver) -> bool:
     """Tenta clicar em controle de solicitar acesso. Retorna True se clicou.
 
@@ -139,6 +132,7 @@ def pedir_acesso(driver: WebDriver) -> bool:
             if any(c in norm for c in candidatos_norm):
                 logger.info("Clicando em pedido de acesso: %s", re.sub(r"\s+", " ", bruto)[:80])
                 clicar(driver, el)
+                _aceitar_confirmacao(driver)
                 return True
         except Exception:  # noqa: BLE001
             continue

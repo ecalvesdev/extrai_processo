@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
 
 from selenium.common.exceptions import WebDriverException
@@ -13,10 +14,15 @@ from selenium.webdriver.chrome.webdriver import WebDriver as Chrome
 
 logger = logging.getLogger(__name__)
 
+# Sem isto, o chromedriver abre um console preto quando o painel roda como .exe.
+_SEM_JANELA = 0x08000000 if sys.platform == "win32" else 0
+_TEMPO_CARGA_PAGINA = 90
+
 
 def _chromedriver_local() -> Path | None:
     """Chromedriver em runtime/drivers ao lado do projeto ou do executável."""
     candidatos = [
+        Path(sys.executable).resolve().parent / "runtime" / "drivers" / "chromedriver.exe",
         Path(__file__).resolve().parents[1] / "runtime" / "drivers" / "chromedriver.exe",
         Path.cwd() / "runtime" / "drivers" / "chromedriver.exe",
     ]
@@ -66,21 +72,55 @@ def configurar_driver(pasta_download: Path) -> Chrome:
     if chrome is not None:
         options.binary_location = str(chrome)
 
+    # O Selenium Manager envia estatísticas de uso por padrão; aqui não.
+    os.environ.setdefault("SE_AVOID_STATS", "true")
     caminho = _chromedriver_local()
+    driver = None
     try:
         if caminho is not None:
             logger.info("ChromeDriver local: %s", caminho)
-            driver = Chrome(options=options, service=ChromeService(executable_path=str(caminho)))
+            servico = ChromeService(
+                executable_path=str(caminho), popen_kw={"creation_flags": _SEM_JANELA}
+            )
         else:
             # Selenium Manager / chromedriver no PATH
             logger.info("ChromeDriver: Selenium Manager / PATH")
-            driver = Chrome(options=options)
+            servico = ChromeService(popen_kw={"creation_flags": _SEM_JANELA})
+        driver = Chrome(options=options, service=servico)
+        driver.set_page_load_timeout(_TEMPO_CARGA_PAGINA)
         driver.maximize_window()
         logger.info("Downloads do Chrome em: %s", destino)
         return driver
     except WebDriverException as exc:
         logger.error("Falha ao configurar o Chrome: %s", exc)
+        if driver is not None:
+            encerrar_driver(driver)
         raise RuntimeError(
             "Falha ao abrir o Chrome. É preciso ter o Google Chrome instalado neste computador. "
             f"Detalhe: {exc}"
         ) from exc
+
+
+def definir_pasta_download(driver: Chrome, pasta: Path) -> bool:
+    """Troca a pasta de download do Chrome já aberto. False se não suportado."""
+    pasta = Path(pasta)
+    pasta.mkdir(parents=True, exist_ok=True)
+    try:
+        driver.execute_cdp_cmd(
+            "Browser.setDownloadBehavior",
+            {"behavior": "allow", "downloadPath": str(pasta.resolve())},
+        )
+        return True
+    except (WebDriverException, AttributeError) as exc:
+        logger.warning("Não foi possível trocar a pasta de download: %s", exc)
+        return False
+
+
+def encerrar_driver(driver: Chrome | None) -> None:
+    """Fecha o Chrome e o chromedriver sem propagar erro."""
+    if driver is None:
+        return
+    try:
+        driver.quit()
+    except Exception:  # noqa: BLE001
+        logger.debug("Falha ao encerrar o Chrome", exc_info=True)

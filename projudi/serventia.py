@@ -5,8 +5,13 @@ from __future__ import annotations
 import logging
 import re
 import time
+from typing import Callable
 
-from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support import expected_conditions as EC
@@ -40,6 +45,25 @@ def _clicar_cargo(driver: WebDriver, link) -> None:
         driver.execute_script("arguments[0].click();", link)
     except Exception:  # noqa: BLE001
         driver.execute_script("arguments[0].click();", link)
+
+
+def _saiu_da_lista(url_antes: str, link) -> Callable[[WebDriver], bool]:
+    """Condição de espera: a página mudou depois do clique no cargo.
+
+    Só a invalidação do link não basta: com a lista em um iframe, a troca da
+    página inteira não era percebida e a espera ia até o fim do prazo.
+    """
+
+    def condicao(driver: WebDriver) -> bool:
+        try:
+            if driver.current_url != url_antes:
+                return True
+            link.is_enabled()
+            return False
+        except WebDriverException:
+            return True
+
+    return condicao
 
 
 def _encontrar_fieldset(driver: WebDriver, alvo: str):
@@ -157,9 +181,10 @@ def selecionar_serventia(
         )
 
     logger.info("Selecionando '%s' -> %s", legenda.strip(), cargo or "(sem texto)")
+    url_antes = driver.current_url
     _clicar_cargo(driver, link)
     try:
-        espera.until(EC.staleness_of(link))
+        espera.until(_saiu_da_lista(url_antes, link))
     except TimeoutException:
         # Alguns perfis trocam a página sem invalidar o nó imediatamente.
         time.sleep(1.0)
@@ -173,7 +198,7 @@ def selecionar_serventia(
                 driver.execute_script("arguments[0].click();", link2)
                 cargo = cargo2 or cargo
                 try:
-                    espera.until(EC.staleness_of(link2))
+                    espera.until(_saiu_da_lista(url_antes, link2))
                 except TimeoutException as exc:
                     raise RuntimeError(
                         f"A página não mudou após selecionar '{nome_serventia}'."

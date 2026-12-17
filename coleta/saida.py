@@ -23,21 +23,31 @@ def criar_pasta_tmp(saida_raiz: Path) -> Path:
 
 
 def publicar_atomicamente(tmp: Path, destino: Path) -> bool:
-    """Move pasta temporária para destino final (replace). Retorna True se ok."""
+    """Move pasta temporária para destino final (replace). Retorna True se ok.
+
+    A versão anterior só é apagada depois que a nova está no lugar; se a troca
+    falhar, ela volta.
+    """
     destino = Path(destino)
     destino.parent.mkdir(parents=True, exist_ok=True)
+    antigo: Optional[Path] = None
     try:
         if destino.exists():
-            shutil.rmtree(destino)
+            antigo = Path(tempfile.mkdtemp(prefix="coleta_antigo_", dir=str(destino.parent)))
+            os.replace(str(destino), str(antigo / destino.name))
         # rename atômico no mesmo volume
         os.replace(str(tmp), str(destino))
-        return True
     except OSError:
-        try:
-            shutil.move(str(tmp), str(destino))
-            return True
-        except OSError:
-            return False
+        if antigo is not None:
+            guardado = antigo / destino.name
+            if guardado.exists() and not destino.exists():
+                os.replace(str(guardado), str(destino))
+            if not guardado.exists():
+                shutil.rmtree(antigo, ignore_errors=True)
+        return False
+    if antigo is not None:
+        shutil.rmtree(antigo, ignore_errors=True)
+    return True
 
 
 def gravar_meta(

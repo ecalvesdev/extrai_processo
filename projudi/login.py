@@ -19,6 +19,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
 
 from projudi.constantes import BASE_URL, URL_SERVENTIAS
+from projudi.excecoes import CapturaCancelada
 from projudi.util import normalizar_texto, transitorio
 
 logger = logging.getLogger(__name__)
@@ -229,7 +230,22 @@ def listar_legendas_serventia(driver: WebDriver) -> list[str]:
     return saida
 
 
-def _clicar_acesso_corporativo(driver: WebDriver, on_log: LogCb | None = None) -> bool:
+def na_tela_de_login(driver: WebDriver) -> bool:
+    """True quando o Projudi está pedindo login (sessão nova ou expirada)."""
+    try:
+        _default_content(driver)
+        return any(
+            el.is_displayed()
+            for by, sel in _CANDIDATOS_ACESSO_CORPORATIVO[:3]
+            for el in driver.find_elements(by, sel)
+        )
+    except WebDriverException:
+        return False
+
+
+def _clicar_acesso_corporativo(
+    driver: WebDriver, on_log: LogCb | None = None, cancelar: CancelarCb | None = None
+) -> bool:
     """Tenta clicar no Acesso Corporativo. True se clicou; False se não achou."""
 
     def _log(msg: str) -> None:
@@ -243,6 +259,8 @@ def _clicar_acesso_corporativo(driver: WebDriver, on_log: LogCb | None = None) -
     # Página com strategy=none: dá um tempo extra ao formulário de login.
     fim = time.time() + 25
     while time.time() < fim:
+        if cancelar and cancelar():
+            raise CapturaCancelada("Parado pelo usuário.")
         for by, seletor in _CANDIDATOS_ACESSO_CORPORATIVO:
             try:
                 els = driver.find_elements(by, seletor)
@@ -274,6 +292,7 @@ def login_corporativo(
     confirmacao_login: threading.Event,
     cancelar: CancelarCb | None = None,
     on_log: LogCb | None = None,
+    on_aguardando: Callable[[], None] | None = None,
 ) -> None:
     """Abre o Projudi, tenta Acesso Corporativo e espera o botão do painel.
 
@@ -292,7 +311,7 @@ def login_corporativo(
     driver.get(f"{base_url.rstrip('/')}/")
 
     _log("Procurando «Acesso Corporativo» (botão atual do TJGO)...")
-    if not _clicar_acesso_corporativo(driver, on_log=on_log):
+    if not _clicar_acesso_corporativo(driver, on_log=on_log, cancelar=cancelar):
         _log(
             "Não achei/cliquei automaticamente em «Acesso Corporativo». "
             "No Chrome, clique em «Acesso Corporativo» (ou «Acesso para "
@@ -307,12 +326,15 @@ def login_corporativo(
         )
 
     while True:
+        # Avisa a cada volta: se a confirmação anterior falhou, o painel volta a pedir.
+        if on_aguardando:
+            on_aguardando()
         while not confirmacao_login.wait(timeout=0.25):
             if cancelar and cancelar():
-                raise RuntimeError("Cancelado aguardando o login.")
+                raise CapturaCancelada("Parado pelo usuário.")
 
         if cancelar and cancelar():
-            raise RuntimeError("Cancelado aguardando o login.")
+            raise CapturaCancelada("Parado pelo usuário.")
 
         confirmacao_login.clear()
         _log("Confirmação recebida — verificando página de serventias...")

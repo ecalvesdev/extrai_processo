@@ -8,11 +8,7 @@ import time
 import unicodedata
 from typing import Callable, TypeVar
 
-from selenium.common.exceptions import (
-    ElementClickInterceptedException,
-    TimeoutException,
-    WebDriverException,
-)
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
@@ -49,33 +45,85 @@ def normalizar_nome_serventia(nome: str) -> str:
 
 def sanitizar_numero_arquivo(numero: str) -> str:
     """Número seguro para nome de arquivo (remove caracteres inválidos no Windows)."""
-    limpo = re.sub(r'[<>:"/\\|?*]', "_", (numero or "").strip())
-    limpo = re.sub(r"\s+", "_", limpo)
+    limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (numero or "").strip())
+    limpo = re.sub(r"\s+", "_", limpo).strip(".")[:120]
     return limpo or "processo"
 
 
+# CNJ completo, com ou sem pontuação (o Projudi às vezes usa ponto no lugar do hífen).
+_RE_CNJ = re.compile(
+    r"(?<!\d)(\d{7})[-.]?(\d{2})\.?(\d{4})\.?(\d)\.?(\d{2})\.?(\d{4})(?!\d)"
+)
+
+
+# Forma curta usada no dia a dia: sequencial + dígito (zero à esquerda opcional).
+_RE_CURTO = re.compile(r"(?<![\d.,/-])\d{6,7}[-.]\d{2}(?![\d/-]|[.,]\d)")
+
+
+def achar_cnjs(texto: str) -> list[str]:
+    """Todos os números CNJ completos do texto, já no formato padrão."""
+    return [
+        f"{a}-{b}.{c}.{d}.{e}.{f}" for a, b, c, d, e, f in _RE_CNJ.findall(texto or "")
+    ]
+
+
 def parse_lista_processos(texto: str) -> list[str]:
-    """Extrai números de processo de um texto (um por linha; ignora vazios e #)."""
+    """Extrai números de processo de um texto colado.
+
+    Aceita um por linha, vários na mesma linha, com nomes ou numeração em volta
+    e com ou sem pontuação. Ignora linhas vazias, comentários (#) e repetidos.
+    """
     vistos: set[str] = set()
     saida: list[str] = []
     for linha in (texto or "").splitlines():
-        n = linha.strip()
-        if not n or n.startswith("#"):
+        linha = linha.strip()
+        if not linha or linha.startswith("#"):
             continue
-        # remove vírgulas acidentais no fim
-        n = n.rstrip(",;")
-        chave = re.sub(r"\D", "", n)
-        if not chave:
-            continue
-        if chave in vistos:
-            continue
-        vistos.add(chave)
-        saida.append(n)
+        # Sem número completo: forma curta; senão mantém o que foi digitado.
+        achados = (
+            achar_cnjs(linha)
+            or _RE_CURTO.findall(linha)
+            or [p.strip() for p in re.split(r"[,;\t]", linha)]
+        )
+        for n in achados:
+            chave = digitos_numero(n)
+            if not chave or chave in vistos:
+                continue
+            vistos.add(chave)
+            saida.append(n)
     return saida
+
+
+def achar_processos(texto: str) -> list[str]:
+    """Números de processo (completos ou curtos) em arquivo com outras colunas."""
+    achados: list[str] = []
+    for linha in (texto or "").splitlines():
+        achados += achar_cnjs(linha) or _RE_CURTO.findall(linha)
+    return parse_lista_processos("\n".join(achados))
 
 
 def digitos_numero(numero: str) -> str:
     return re.sub(r"\D", "", numero or "")
+
+
+def cnj_valido(numero: str) -> bool:
+    """Confere o tamanho e os dígitos verificadores (módulo 97, Res. CNJ 65/2008)."""
+    d = digitos_numero(numero)
+    if len(d) != 20:
+        return False
+    return int(d[:7] + d[9:] + d[7:9]) % 97 == 1
+
+
+def mesmo_processo(a: str, b: str) -> bool | None:
+    """Compara números pelos dígitos; aceita a forma curta (sequencial + dígito).
+
+    None quando não dá para concluir (um dos dois é curto demais).
+    """
+    da, db = digitos_numero(a).lstrip("0"), digitos_numero(b).lstrip("0")
+    if len(digitos_numero(a)) < 7 or len(digitos_numero(b)) < 7 or not da or not db:
+        return None
+    menor, maior = sorted((da, db), key=len)
+    return maior.startswith(menor)
 
 
 def espera(driver: WebDriver, timeout: float = TEMPO_PAGINA_SEGUNDOS) -> WebDriverWait:
@@ -145,17 +193,14 @@ def preencher(driver: WebDriver, campo: WebElement, valor: str) -> None:
 
 
 def clicar(driver: WebDriver, elemento: WebElement) -> None:
-    """Rola até o centro e clica; se interceptado, usa JS."""
-    try:
-        driver.execute_script(
-            """
-            arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});
-            arguments[0].click();
-            """,
-            elemento,
-        )
-    except ElementClickInterceptedException:
-        driver.execute_script("arguments[0].click();", elemento)
+    """Rola até o centro e clica via JS (não é bloqueado por sobreposições)."""
+    driver.execute_script(
+        """
+        arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});
+        arguments[0].click();
+        """,
+        elemento,
+    )
 
 
 def texto_elemento(elemento: WebElement) -> str:

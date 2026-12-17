@@ -16,7 +16,9 @@ from projudi.constantes import (
     TEMPO_PAGINA_SEGUNDOS,
     URL_BUSCA_PROCESSO,
 )
-from projudi.util import clicar, espera, ir_para, preencher, tentar
+from projudi.acesso import sem_acesso
+from projudi.excecoes import ProcessoDivergente, SemAcesso
+from projudi.util import achar_cnjs, clicar, espera, ir_para, mesmo_processo, preencher, tentar
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,41 @@ def capa_aberta(driver: WebDriver, timeout: float = TEMPO_BUSCA_CAPA_SEGUNDOS) -
     return True
 
 
+def numero_da_capa(driver: WebDriver) -> str:
+    """Número exibido na capa aberta ('' se não houver)."""
+    spans = driver.find_elements(*_CHAVE_ABERTA)
+    texto = (spans[0].text or "").strip() if spans else ""
+    cnjs = achar_cnjs(texto)
+    return cnjs[0] if cnjs else texto
+
+
+def conferir_capa(driver: WebDriver, numero: str) -> None:
+    """Garante que a capa aberta é a do processo pedido.
+
+    Sem esta conferência, um resultado errado da busca seria baixado e salvo
+    com o número solicitado.
+    """
+    na_tela = numero_da_capa(driver)
+    igual = mesmo_processo(na_tela, numero)
+    if igual is False:
+        raise ProcessoDivergente(
+            f"O Projudi abriu o processo {na_tela}, e não o {numero}. Nada foi baixado."
+        )
+    if igual is None:
+        logger.warning("Não foi possível conferir o número da capa (%r).", na_tela)
+
+
+def _aguardar_resultado(driver: WebDriver, timeout: float = TEMPO_BUSCA_CAPA_SEGUNDOS) -> bool:
+    """True quando a capa abre. Levanta SemAcesso assim que a tela disser isso."""
+    fim = time.monotonic() + timeout
+    while time.monotonic() < fim:
+        if capa_aberta(driver, timeout=0.5):
+            return True
+        if sem_acesso(driver):
+            raise SemAcesso("Sem acesso ao processo.")
+    return False
+
+
 def _clicar_primeiro_resultado(driver: WebDriver) -> bool:
     """Se a busca listar resultados (duplicados), tenta abrir o primeiro link."""
     seletores = (
@@ -87,7 +124,9 @@ def _clicar_primeiro_resultado(driver: WebDriver) -> bool:
                     continue
                 logger.info("Abrindo processo pelo link da lista de resultados.")
                 clicar(driver, link)
-                return capa_aberta(driver, TEMPO_BUSCA_CAPA_SEGUNDOS)
+                return _aguardar_resultado(driver)
+            except SemAcesso:
+                raise
             except Exception:  # noqa: BLE001
                 continue
     return False
@@ -102,6 +141,8 @@ def buscar_e_abrir_processo(
 
     Raises:
         LookupError: processo não encontrado / capa não abriu.
+        SemAcesso: o Projudi informou falta de permissão.
+        ProcessoDivergente: a capa aberta é de outro processo.
         RuntimeError: falha de navegação.
     """
     numero = (numero or "").strip()
@@ -126,15 +167,17 @@ def buscar_e_abrir_processo(
     clicar(driver, botao)
 
     time.sleep(0.15)  # breve estabilização pós-submit (não é sync principal)
-    if capa_aberta(driver):
+    if _aguardar_resultado(driver):
+        conferir_capa(driver, numero)
         logger.info("Capa do processo %s aberta.", numero)
         return
 
     if _clicar_primeiro_resultado(driver):
+        conferir_capa(driver, numero)
         logger.info("Capa do processo %s aberta pela lista.", numero)
         return
 
     raise LookupError(
-        f"Não foi possível abrir a capa do processo '{numero}' "
-        "(#span_proc_numero não apareceu)."
+        f"Processo {numero} não encontrado: a capa não abriu no Projudi. "
+        "Confira o número e se a serventia tem acesso a ele."
     )

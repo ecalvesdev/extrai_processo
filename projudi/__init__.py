@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from projudi.orquestrador import executar_captura
+from projudi.orquestrador import SessaoNavegador, executar_captura
 
-__all__ = ["executar_captura"]
+__all__ = ["SessaoNavegador", "executar_captura"]

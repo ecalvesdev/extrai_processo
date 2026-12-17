@@ -17,7 +17,7 @@ from coleta.constantes import (
     VERSAO_REGRAS,
 )
 from coleta.pipeline import processar_pdf
-from coleta.saida import marcar_piloto_ok, piloto_valido_para_lote
+from coleta.saida import marcar_piloto_ok, piloto_valido_para_lote, publicar_atomicamente
 from coleta.carimbo import intervalo_coincide_carimbo, spans_carimbo_usuario
 from testes_coleta.helpers import (
     CNJ_A,
@@ -308,6 +308,28 @@ class TestCliHelp(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--entrada", proc.stdout)
         self.assertIn("--modo", proc.stdout)
+
+
+class TestPublicacaoAtomica(BaseColetaTest):
+    def _pastas(self) -> tuple[Path, Path]:
+        destino = self.saida / "cnj" / "hash"
+        destino.mkdir(parents=True)
+        (destino / "v.txt").write_text("antigo", encoding="utf-8")
+        tmp = self.saida / "tmp"
+        tmp.mkdir()
+        (tmp / "v.txt").write_text("novo", encoding="utf-8")
+        return tmp, destino
+
+    def test_substitui_e_nao_deixa_sobras(self) -> None:
+        tmp, destino = self._pastas()
+        self.assertTrue(publicar_atomicamente(tmp, destino))
+        self.assertEqual((destino / "v.txt").read_text(encoding="utf-8"), "novo")
+        self.assertEqual([p.name for p in destino.parent.iterdir()], ["hash"])
+
+    def test_falha_preserva_a_versao_anterior(self) -> None:
+        _tmp, destino = self._pastas()
+        self.assertFalse(publicar_atomicamente(self.saida / "nao_existe", destino))
+        self.assertEqual((destino / "v.txt").read_text(encoding="utf-8"), "antigo")
 
 
 if __name__ == "__main__":

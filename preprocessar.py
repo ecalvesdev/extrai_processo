@@ -111,6 +111,7 @@ RE_CAPA_PROCESSO = re.compile(
     r"(?:n[ºo°.]?|[:.])?\s*([\d./\-]+)",
     re.IGNORECASE,
 )
+RE_CNJ = re.compile(r"\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}")
 RE_CAPA_JUIZO = re.compile(
     r"(?:Ju[ií]zo|Vara|Comarca)\s*[:.]?\s*(.+?)(?:\n|$)", re.IGNORECASE
 )
@@ -441,9 +442,38 @@ def separar_corpo_rodape(texto_bruto: str) -> tuple[str, RodapeInfo]:
 # ---------------------------------------------------------------------------
 # Etapa 1 — Extrair páginas
 # ---------------------------------------------------------------------------
+def _abrir_pdf(pdf_path: Path) -> Any:
+    """Abre o PDF ou explica, em português, por que não dá para usar."""
+    try:
+        doc = pymupdf.open(pdf_path)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{pdf_path.name} está corrompido ou não é um PDF.") from exc
+    problema = ""
+    if not doc.is_pdf:
+        problema = "não é um PDF."
+    elif doc.needs_pass:
+        problema = "está protegido por senha."
+    elif len(doc) == 0:
+        problema = "não tem páginas."
+    if problema:
+        doc.close()
+        raise ValueError(f"{pdf_path.name} {problema}")
+    return doc
+
+
+def numeros_no_inicio_do_pdf(pdf_path: Path, max_paginas: int = 5) -> list[str]:
+    """Números CNJ citados nas primeiras páginas, na ordem em que aparecem."""
+    doc = _abrir_pdf(pdf_path)
+    try:
+        texto = "\n".join(doc[i].get_text() or "" for i in range(min(max_paginas, len(doc))))
+    finally:
+        doc.close()
+    return list(dict.fromkeys(RE_CNJ.findall(texto)))
+
+
 def extrair_paginas(pdf_path: Path) -> list[Pagina]:
     """Extrai todas as páginas — sem limite de quantidade (PDFs podem ter 240+)."""
-    doc = pymupdf.open(pdf_path)
+    doc = _abrir_pdf(pdf_path)
     paginas: list[Pagina] = []
     try:
         total = len(doc)
@@ -552,6 +582,19 @@ def _doc_de_paginas(paginas: list[Pagina]) -> Documento:
 # ---------------------------------------------------------------------------
 # Capa
 # ---------------------------------------------------------------------------
+def _numero_da_capa(blob: str) -> Optional[str]:
+    """Nº do processo na capa: CNJ completo primeiro; senão o 1º com dígitos.
+
+    Exigir dígitos evita capturar pontuação solta («Processo ..»), que viraria
+    nome de pasta e gravaria o resultado fora da pasta de saída.
+    """
+    achados = [m.group(1).strip(" ./-") for m in RE_CAPA_PROCESSO.finditer(blob)]
+    for n in achados:
+        if RE_CNJ.fullmatch(n):
+            return n
+    return next((n for n in achados if sum(c.isdigit() for c in n) >= 5), None)
+
+
 def extrair_capa(paginas: list[Pagina]) -> CapaInfo:
     capa = CapaInfo()
     # Capa tipicamente páginas iniciais sem rodapé completo
@@ -565,9 +608,7 @@ def extrair_capa(paginas: list[Pagina]) -> CapaInfo:
         textos.append(paginas[0].texto_bruto)
     blob = "\n".join(textos)
 
-    m = RE_CAPA_PROCESSO.search(blob)
-    if m:
-        capa.processo = m.group(1).strip()
+    capa.processo = _numero_da_capa(blob)
     m = RE_CAPA_JUIZO.search(blob)
     if m:
         capa.juizo = m.group(1).strip()
@@ -782,9 +823,8 @@ def e_ignorar_43(doc: Documento) -> tuple[bool, str]:
             "termo de posse",
             "termodeposse",
             "portaria",
-            "decreto",
         )
-    ) or re.search(r"\bport[._]", arquivo_n):
+    ) or re.search(r"\bport[._]", arquivo_n) or re.search(r"decreto(?!u)", blob):
         return True, "categoria_arquivo:portaria_posse_decreto"
 
     # Documento pessoal
@@ -802,7 +842,8 @@ def e_ignorar_43(doc: Documento) -> tuple[bool, str]:
         )
     ) or (
         all(p.so_imagem for p in doc.paginas)
-        and any(k in blob for k in ("rg", "cpf", "cnh", "identidade"))
+        # «rg» só como sigla: solto, casava com «urgência», «cargo», «embargos»...
+        and re.search(r"(?<![a-z])rg(?![a-z])|cpf|cnh|identidade", blob)
     ):
         return True, "categoria_arquivo:doc_pessoal"
 
@@ -1201,13 +1242,13 @@ def extrair_achados(
         if doc.acao not in (ACAO_LER, ACAO_REDUZIDA):
             continue
         if doc.acao == ACAO_REDUZIDA:
-            achados.extend(_extrair_boleto(doc))
+            achados.extend(_na_pagina_certa(doc, _extrair_boleto(doc)))
             continue
         # Intimação: campos essenciais
         if contem_normalizado(doc.mov_titulo or "", "intimacao") or contem_normalizado(
             doc.arquivo_nome or "", "intimacao"
         ):
-            achados.extend(_extrair_intimacao(doc, usuarios_carimbo))
+            achados.extend(_na_pagina_certa(doc, _extrair_intimacao(doc, usuarios_carimbo)))
         for p in doc.paginas:
             texto = p.corpo
             if doc.ocr_texto and p is doc.paginas[0]:
@@ -1222,6 +1263,29 @@ def extrair_achados(
                 )
             )
     return achados
+
+
+def _na_pagina_certa(doc: Documento, achados: list[Achado]) -> list[Achado]:
+    """Aponta cada achado para a página do documento onde o valor está.
+
+    Estes extratores leem o documento inteiro de uma vez. Sem isto, um dado da
+    2ª página era atribuído à 1ª, a validação 5 acusava e o processo inteiro
+    ficava sem resultado.
+    """
+    brutos = [(p.n, re.sub(r"\s+", "", p.texto_bruto or "")) for p in doc.paginas]
+    for a in achados:
+        valor = re.sub(r"\s+", "", a.valor_bruto or "")
+        a.pagina_fisica = next((n for n, b in brutos if valor in b), a.pagina_fisica)
+    return achados
+
+
+_COM_ACENTO = {"a": "[aáàâã]", "e": "[eéê]", "i": "[ií]", "o": "[oóôõ]", "u": "[uúü]", " ": r"\s+"}
+
+
+def _nome_literal(texto: str, nome: str) -> Optional[str]:
+    """O nome exatamente como está escrito no texto (caixa e acentos)."""
+    m = re.search("".join(_COM_ACENTO.get(c, re.escape(c)) for c in nome), texto, re.IGNORECASE)
+    return m.group(0) if m else None
 
 
 def _contexto(texto: str, start: int, end: int, raio: int = 80) -> str:
@@ -1502,7 +1566,7 @@ def _extrair_intimacao(
                     movimentacao=doc.mov_num,
                     documento=nome_doc,
                     trecho=nome,
-                    valor_bruto=nome,
+                    valor_bruto=_nome_literal(texto, nome) or nome,
                     tipo="intimacao_advogado",
                 )
             )
@@ -2289,7 +2353,16 @@ def gerar_pdf_para_leitura(
                 out.set_toc(toc)
             except Exception:  # noqa: BLE001
                 pass
-        out.save(str(destino), garbage=4, deflate=True)
+        parcial = destino.with_name(destino.name + ".parcial")
+        out.save(str(parcial), garbage=4, deflate=True)
+        try:
+            os.replace(parcial, destino)
+        except PermissionError as exc:
+            parcial.unlink(missing_ok=True)
+            raise PermissionError(
+                f"Feche o arquivo {destino.name}, que está aberto em outro programa, "
+                "e processe de novo."
+            ) from exc
 
         fontes = escolher_fontes()
         return {
@@ -3198,10 +3271,14 @@ def processar_pdf(pdf_path: Path, saida_raiz: Path) -> dict[str, Any]:
     capa = extrair_capa(paginas)
     numero = obter_numero_processo(paginas, capa, pdf_path.stem)
     # sanitizar pasta / nome do resumo
-    numero_safe = re.sub(r'[<>:"/\\|?*]', "_", numero)
+    numero_safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", numero).strip(" .") or "processo"
     pasta_proc = saida_raiz / numero_safe
     pasta_proc.mkdir(parents=True, exist_ok=True)
     pasta_img = pasta_proc / "imagens"
+
+    # PNGs de uma execução anterior não valem para a triagem atual
+    for antigo in pasta_img.glob("p[0-9]*.png"):
+        antigo.unlink(missing_ok=True)
 
     docs = agrupar_documentos(paginas)
     print(f"  Documentos agrupados: {len(docs)} (PDF com {total} páginas)")
@@ -3431,11 +3508,29 @@ def processar_pdf(pdf_path: Path, saida_raiz: Path) -> dict[str, Any]:
     return resumo
 
 
-def escrever_resumos(resumos: list[dict[str, Any]], saida: Path) -> None:
-    """Grava resumo_geral.csv e resumo_lote.csv na raiz da saída."""
+def _resumos_anteriores(path: Path, novos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Linhas já gravadas que não foram refeitas agora (chave: pdf + processo)."""
+    if not path.is_file():
+        return []
+    refeitos = {(str(r.get("pdf")), str(r.get("processo"))) for r in novos}
+    with path.open(encoding="utf-8", newline="") as f:
+        return [
+            r for r in csv.DictReader(f) if (r.get("pdf"), r.get("processo")) not in refeitos
+        ]
+
+
+def escrever_resumos(
+    resumos: list[dict[str, Any]], saida: Path, *, acumular: bool = False
+) -> None:
+    """Grava resumo_geral.csv e resumo_lote.csv na raiz da saída.
+
+    Com `acumular`, o resumo_geral mantém as linhas dos lotes anteriores; o
+    resumo_lote traz sempre só o lote atual.
+    """
+    geral = saida / "resumo_geral.csv"
     escrever_csv(
-        saida / "resumo_geral.csv",
-        resumos,
+        geral,
+        (_resumos_anteriores(geral, resumos) if acumular else []) + resumos,
         [
             "pdf",
             "processo",

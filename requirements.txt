@@ -1,5 +1,5 @@
 pymupdf>=1.24.0
 customtkinter>=5.2.0
-pyinstaller>=6.0.0  # sÛ para gerar o .exe
-selenium>=4.20.0  # captura Projudi (Chrome + ChromeDriver/Selenium Manager necess·rios)
-# pytesseract / Pillow: OCR opcional ao rodar via python (n„o vai no .exe)
+pyinstaller>=6.0.0  # s√≥ para gerar o .exe
+selenium>=4.20.0  # captura Projudi (Chrome + ChromeDriver/Selenium Manager necess√°rios)
+# pytesseract / Pillow: OCR opcional ao rodar via python (n√£o vai no .exe)
